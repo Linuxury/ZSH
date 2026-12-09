@@ -9,6 +9,73 @@
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
+# _nru_bg_guard — keep an unattended update from colliding with this rebuild.
+#
+# nixos-config's auto-update runs nixos-auto-update.service (user, 40 min
+# after login plus a 5-min warning) and nixos-upgrade.service (system,
+# weekly). Two rebuilds at once fail each other, so before rebuilding:
+#   - mark this session done and stop the login timer, so it can't fire later
+#   - login service still checking or in its 5-min warning: stop it; nothing
+#     has been built yet, so nothing is reported as failed
+#   - either service rebuilding: follow its log until it ends. Our own rebuild
+#     then runs anyway: "No changes" after a success, the retry after a failure
+# On hosts without these units every check finds nothing.
+# ---------------------------------------------------------------------------
+_nru_bg_guard() {
+  touch /run/user/$UID/nixos-update-done 2>/dev/null
+  systemctl --user stop nixos-auto-update.timer 2>/dev/null
+  case $(systemctl --user show -p SubState --value nixos-auto-update.service 2>/dev/null) in
+    condition|start-pre)
+      systemctl --user stop nixos-auto-update.service 2>/dev/null
+      printf "  ⏸  Background update cancelled · nru is taking over\n\n" ;;
+    start)
+      _nru_bg_follow "Background update" --user nixos-auto-update.service \
+        tail -n0 -F /var/log/nixos-auto-update.log ;;
+  esac
+  _nru_unit_busy "" nixos-upgrade.service &&
+    _nru_bg_follow "Weekly update" "" nixos-upgrade.service \
+      journalctl -f -n0 -o cat -u nixos-upgrade.service
+  return 0
+}
+
+# _nru_unit_busy SCOPE UNIT — true while UNIT is starting, running or stopping.
+# A oneshot service stays "activating" for its whole run, so `is-active`
+# (true only for "active") would miss it.
+_nru_unit_busy() {
+  [[ $(systemctl $1 show -p ActiveState --value "$2" 2>/dev/null) == (activating|active|deactivating) ]]
+}
+
+# _nru_bg_follow LABEL SCOPE UNIT LOG-CMD... — print LOG-CMD's lines, indented
+# under a "│", until UNIT stops, then report how it ended. Success is read from
+# /etc/nixos-last-update-time (rewritten by nixos-auto-update on success) or,
+# for the system unit, its Result property.
+_nru_bg_follow() {
+  local label=$1 scope=$2 unit=$3 since before follower gen
+  shift 3
+  before=$(cat /etc/nixos-last-update-time 2>/dev/null)
+  # InactiveExitTimestamp: "Tue 2026-12-08 14:02:11 EST" → "14:02"
+  since=${${(s: :)$(systemctl $scope show -p InactiveExitTimestamp --value "$unit")}[3]%:*}
+  printf "  ⧗  %s already running (started %s) · following log\n" "$label" "$since"
+  # >(…) feeds the log through sed; killing the follower ends sed with it.
+  "$@" 2>/dev/null > >(sed -u 's/^/     │ /') &|
+  follower=$!
+  {
+    while _nru_unit_busy "$scope" "$unit"; do sleep 2; done
+  } always {
+    kill $follower 2>/dev/null
+  }
+  sleep 0.3   # let sed flush its last lines
+  gen=${${$(readlink /nix/var/nix/profiles/system)#system-}%-link}
+  if [[ $scope == --user && $(cat /etc/nixos-last-update-time 2>/dev/null) != $before ]] ||
+     [[ -z $scope && $(systemctl show -p Result --value "$unit") == success ]]; then
+    printf "  ✓  %s finished · generation %s\n\n" "$label" "$gen"
+  else
+    printf "  ✗  %s failed · see %s · nru will rebuild itself\n\n" "$label" \
+      "${${scope:+/var/log/nixos-auto-update.log}:-journalctl -u $unit}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # _nixos_run — run a rebuild command with live progress, logging and a summary.
 #
 # Usage: _nixos_run CMD [ARGS...]      CMD is the full rebuild command line
@@ -35,6 +102,7 @@
 # ---------------------------------------------------------------------------
 _nixos_run() {
   local tmplog exit_code old_system new_system statef ok=0
+  _nru_bg_guard
   mkdir -p "$_NRU_CACHE"
   tmplog=$(mktemp /tmp/nixos-rebuild-XXXXXX.log)
   statef="$_NRU_CACHE/.ticker.$$"

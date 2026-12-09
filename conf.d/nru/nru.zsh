@@ -47,6 +47,10 @@ nru() {
   echo "══════════════════════════════════════════════════════════"
   echo ""
 
+  # Step 0 — cancel or wait for a background update first (run.zsh), so it
+  # can't start mid-way through the steps below. _nixos_run checks again.
+  _nru_bg_guard
+
   # Step 1 — Flake group. _NRU_GRP_PREV= forgets what an earlier run printed
   # so the first group starts without a leading blank line. A failed or
   # declined pull ends nru here.
