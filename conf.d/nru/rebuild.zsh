@@ -140,9 +140,12 @@ _nru_rebuild() {
   # Auto-update markers (read by nixos-config modules/services/auto-update):
   #   /etc/nixos-last-update-time   epoch of the last update; the scheduled run
   #                                 skips if it is under 20h old (file is 0666)
+  #   /etc/nixos-last-update-rev    commit just built; the login check compares
+  #                                 it to GitHub and stays quiet when equal
   #   /run/user/$UID/nixos-update-done  stops the session-start update from
   #                                 running again this boot
   date +%s > /etc/nixos-last-update-time 2>/dev/null || true
+  git -C "$cfg" rev-parse HEAD > /etc/nixos-last-update-rev 2>/dev/null || true
   touch /run/user/$UID/nixos-update-done 2>/dev/null || true
 
   # ── Push shared state (lock writer only) ───────────────────────────────────
